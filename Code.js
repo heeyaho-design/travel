@@ -1,5 +1,4 @@
 function collectAllFestivals() {
-  const collectionStartedAt = new Date();
   const baseUrl =
     "https://www.mcst.go.kr/site/s_culture/festival/festivalList.jsp";
 
@@ -133,7 +132,7 @@ function collectAllFestivals() {
 
   PropertiesService.getScriptProperties().setProperty(
     "lastFestivalCollectionAt",
-    collectionStartedAt.toISOString(),
+    new Date().toISOString(),
   );
 
   Logger.log("------------------------------");
@@ -209,195 +208,638 @@ function getFestivalData() {
 }
 
 // users 시트의 이메일 주소마다 festa 시트의 축제 뉴스를 개별 발송
+
+/**
+ * 이번 주 축제만 골라 축제 소식 이메일 발송
+ * - 기간이 이번 주와 겹치는 축제만 표시
+ * - 날짜 뒤에 요일 표시
+ * - 축제 이미지와 설명 표시
+ * - 축제 분위기의 코랄/오렌지/보라색 디자인
+ * - 하단에 홈페이지 이동 버튼 표시
+ */
+
 function sendFestivalNewsEmails() {
-  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-  const usersSheet = spreadsheet.getSheetByName("users");
-  const festaSheet = spreadsheet.getSheetByName("festa");
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const festaSheet = ss.getSheetByName("festa");
+  const usersSheet = ss.getSheetByName("users");
 
-  if (!usersSheet) {
-    throw new Error("users 시트를 찾을 수 없습니다.");
+  if (!festaSheet || !usersSheet) {
+    throw new Error("festa 또는 users 시트를 찾을 수 없습니다.");
   }
 
-  if (!festaSheet) {
-    throw new Error("festa 시트를 찾을 수 없습니다.");
+  const timezone = "Asia/Seoul";
+
+  // ==========================================
+  // 1. 이번 주 월요일 ~ 일요일 계산
+  // ==========================================
+
+  const todayText = Utilities.formatDate(new Date(), timezone, "yyyy-MM-dd");
+
+  const todayParts = todayText.split("-").map(Number);
+
+  const today = new Date(
+    Date.UTC(todayParts[0], todayParts[1] - 1, todayParts[2]),
+  );
+
+  const dayOfWeek = today.getUTCDay();
+  const daysFromMonday = (dayOfWeek + 6) % 7;
+
+  const weekStart = new Date(today);
+  weekStart.setUTCDate(today.getUTCDate() - daysFromMonday);
+
+  const weekEnd = new Date(weekStart);
+  weekEnd.setUTCDate(weekStart.getUTCDate() + 7);
+
+  // 요일이 포함된 날짜 형식으로 변경
+  const weekStartText = festaEmailFormatDate_(weekStart);
+
+  const weekEndInclusive = new Date(weekEnd);
+  weekEndInclusive.setUTCDate(weekEnd.getUTCDate() - 1);
+
+  const weekEndText = festaEmailFormatDate_(weekEndInclusive);
+
+  // ==========================================
+  // 2. 축제 데이터 가져오기
+  // ==========================================
+
+  const festaData = festaSheet.getDataRange().getDisplayValues();
+
+  if (festaData.length < 2) {
+    throw new Error("축제 데이터가 없습니다.");
   }
 
-  const userLastColumn = usersSheet.getLastColumn();
-  if (userLastColumn === 0) {
-    throw new Error("users 시트에 이메일 항목이 없습니다.");
+  const festaHeaders = festaData[0];
+
+  const nameIndex = festaHeaders.indexOf("축제명");
+  const periodIndex = festaHeaders.indexOf("기간");
+  const placeIndex = festaHeaders.indexOf("장소");
+  const contactIndex = festaHeaders.indexOf("문의");
+  const descriptionIndex = festaHeaders.indexOf("설명");
+  const imageIndex = festaHeaders.indexOf("이미지 URL");
+
+  if (
+    nameIndex === -1 ||
+    periodIndex === -1 ||
+    placeIndex === -1 ||
+    descriptionIndex === -1
+  ) {
+    throw new Error("festa 시트의 열 제목을 확인해 주세요.");
   }
 
-  const userHeaders = usersSheet
-    .getRange(1, 1, 1, userLastColumn)
-    .getDisplayValues()[0]
-    .map((header) => header.trim());
-  const emailColumn = userHeaders.indexOf("이메일");
+  // ==========================================
+  // 3. 이번 주에 진행되는 축제만 추리기
+  // ==========================================
 
-  if (emailColumn === -1) {
-    throw new Error('users 시트에서 "이메일" 열을 찾을 수 없습니다.');
-  }
+  const weeklyFestivals = [];
 
-  const userLastRow = usersSheet.getLastRow();
-  if (userLastRow < 2) {
-    throw new Error("users 시트에 발송 대상 이메일 주소가 없습니다.");
-  }
+  for (let i = 1; i < festaData.length; i++) {
+    const row = festaData[i];
 
-  const emailValues = usersSheet
-    .getRange(2, emailColumn + 1, userLastRow - 1, 1)
-    .getDisplayValues();
-  const recipients = [];
-  const seenEmails = {};
-  const invalidRows = [];
+    const name = row[nameIndex];
+    const period = row[periodIndex];
+    const place = row[placeIndex];
+    const contact = contactIndex !== -1 ? row[contactIndex] : "";
+    const description = row[descriptionIndex];
+    const imageUrl = imageIndex !== -1 ? row[imageIndex] : "";
 
-  emailValues.forEach((row, index) => {
-    const email = row[0].trim();
-    if (!email) return;
+    if (!name || !period) continue;
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      invalidRows.push(index + 2);
-      return;
+    const dates = festaEmailParsePeriod_(period);
+
+    if (!dates) {
+      Logger.log("날짜 형식 확인 필요: " + name + " / " + period);
+      continue;
     }
 
-    const normalizedEmail = email.toLowerCase();
-    if (!seenEmails[normalizedEmail]) {
-      seenEmails[normalizedEmail] = true;
-      recipients.push(email);
-    }
-  });
+    // 축제 기간이 이번 주와 하루라도 겹치면 포함
+    const overlapsThisWeek = dates.start < weekEnd && dates.end >= weekStart;
 
-  if (invalidRows.length > 0) {
+    if (overlapsThisWeek) {
+      weeklyFestivals.push({
+        name: name,
+        period:
+          festaEmailFormatDate_(dates.start) +
+          " ~ " +
+          festaEmailFormatDate_(dates.end),
+        place: place,
+        contact: contact,
+        description: description,
+        imageUrl: imageUrl,
+      });
+    }
+  }
+
+  Logger.log("이번 주 축제 개수: " + weeklyFestivals.length);
+
+  // ==========================================
+  // 4. 구독자 이메일 가져오기
+  // ==========================================
+
+  const usersData = usersSheet.getDataRange().getDisplayValues();
+
+  if (usersData.length < 2) {
+    throw new Error("등록된 구독자가 없습니다.");
+  }
+
+  const userHeaders = usersData[0];
+  const emailIndex = userHeaders.indexOf("이메일");
+
+  if (emailIndex === -1) {
+    throw new Error("users 시트에서 이메일 열을 찾을 수 없습니다.");
+  }
+
+  const emails = [
+    ...new Set(
+      usersData
+        .slice(1)
+        .map((row) => row[emailIndex].trim())
+        .filter((email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)),
+    ),
+  ];
+
+  if (emails.length === 0) {
+    throw new Error("발송할 수 있는 이메일 주소가 없습니다.");
+  }
+
+  // ==========================================
+  // 5. 홈페이지 주소 가져오기
+  // ==========================================
+
+  const websiteUrl = ScriptApp.getService().getUrl();
+
+  if (!websiteUrl) {
     throw new Error(
-      "users 시트의 이메일 주소 형식을 확인해 주세요. 행: " +
-        invalidRows.join(", "),
+      "웹 앱 주소를 가져올 수 없습니다. 웹 앱 배포 상태를 확인해 주세요.",
     );
   }
 
-  if (recipients.length === 0) {
-    throw new Error("발송할 이메일 주소가 없습니다.");
-  }
+  // ==========================================
+  // 6. 이메일 내용 만들기
+  // ==========================================
 
-  const festaLastRow = festaSheet.getLastRow();
-  if (festaLastRow < 2) {
-    throw new Error("festa 시트에 발송할 뉴스 데이터가 없습니다.");
-  }
+  const subject =
+    "🎉 FESTA WEEK | 이번 주 축제 소식 (" +
+    weekStartText +
+    " ~ " +
+    weekEndText +
+    ")";
 
-  const festivals = festaSheet
-    .getRange(2, 1, festaLastRow - 1, 6)
-    .getDisplayValues()
-    .filter((row) => row[0].trim());
+  let htmlBody = `
+    <div style="
+      margin:0;
+      padding:35px 15px;
+      background:#FFF5ED;
+      font-family:Arial,'Malgun Gothic',sans-serif;
+      color:#403044;
+    ">
 
-  if (festivals.length === 0) {
-    throw new Error("festa 시트에 발송할 뉴스 데이터가 없습니다.");
-  }
+      <div style="
+        max-width:650px;
+        margin:0 auto;
+        background:#FFFCF8;
+        border-radius:18px;
+        overflow:hidden;
+      ">
 
-  const escapeHtml = (value) =>
-    value
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
+        <!-- 헤더 -->
+        <div style="
+          background:linear-gradient(135deg,#F28A50,#ED7180,#9272B8);
+          padding:38px 25px;
+          text-align:center;
+          color:#ffffff;
+        ">
+          <div style="
+            font-size:13px;
+            letter-spacing:3px;
+            color:#FFF0E8;
+            margin-bottom:12px;
+          ">
+            LOCAL FESTIVAL NEWS
+          </div>
 
-  const plainBody = festivals
-    .map(
-      (row) =>
-        row[0] +
-        "\n기간: " +
-        row[1] +
-        "\n장소: " +
-        row[2] +
-        "\n문의: " +
-        row[3] +
-        "\n설명: " +
-        row[4] +
-        "\n이미지 URL: " +
-        row[5],
-    )
-    .join("\n\n--------------------\n\n");
+          <div style="
+            font-size:30px;
+            font-weight:bold;
+            letter-spacing:1px;
+          ">
+            FESTA WEEK
+          </div>
 
-  const htmlCards = festivals
-    .map((row) => {
-      const details = [
-        ["장소", row[2]],
-        ["문의", row[3]],
-      ]
-        .filter((item) => item[1])
-        .map(
-          (item) =>
-            `<tr><td style="padding:5px 12px 5px 0;color:#64748b;font-size:13px;white-space:nowrap;">${item[0]}</td>` +
-            `<td style="padding:5px 0;color:#334155;font-size:13px;">${escapeHtml(item[1])}</td></tr>`,
-        )
-        .join("");
-      const imageLink = /^https?:\/\//i.test(row[5])
-        ? `<a href="${escapeHtml(row[5])}" style="display:inline-block;margin-top:16px;padding:9px 14px;border:1px solid #cbd5e1;border-radius:6px;color:#334155;font-size:13px;text-decoration:none;">축제 이미지 보기</a>`
+          <div style="
+            margin-top:15px;
+            font-size:15px;
+            color:#ffffff;
+          ">
+            이번 주에 즐길 수 있는 축제를 만나보세요!
+          </div>
+        </div>
+
+        <!-- 기간 안내 -->
+        <div style="
+          padding:25px 25px 10px;
+          text-align:center;
+        ">
+          <div style="
+            font-size:14px;
+            color:#9B8795;
+          ">
+            THIS WEEK
+          </div>
+
+          <div style="
+            margin-top:8px;
+            font-size:19px;
+            font-weight:bold;
+            color:#D96F50;
+          ">
+            ${weekStartText} ~ ${weekEndText}
+          </div>
+
+          <div style="
+            margin-top:10px;
+            font-size:14px;
+            color:#897B87;
+          ">
+            이번 주에 진행되는 축제 ${weeklyFestivals.length}개
+          </div>
+        </div>
+  `;
+
+  // ==========================================
+  // 7. 축제 카드 만들기
+  // ==========================================
+
+  if (weeklyFestivals.length > 0) {
+    weeklyFestivals.forEach((festival, index) => {
+      const safeName = festaEmailEscapeHtml_(festival.name);
+      const safePeriod = festaEmailEscapeHtml_(festival.period);
+      const safePlace = festaEmailEscapeHtml_(festival.place);
+      const safeContact = festaEmailEscapeHtml_(festival.contact);
+      const safeDescription = festaEmailEscapeHtml_(
+        festival.description || "축제 상세 정보를 확인해 보세요.",
+      );
+
+      const safeImageUrl = /^https?:\/\//i.test(festival.imageUrl)
+        ? festaEmailEscapeHtml_(festival.imageUrl)
         : "";
 
-      return (
-        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 16px;border:1px solid #e2e8f0;border-radius:10px;background-color:#ffffff;">' +
-        '<tr><td style="padding:22px 24px;">' +
-        '<div style="margin-bottom:10px;color:#2563eb;font-size:12px;font-weight:bold;letter-spacing:1px;">FESTIVAL NEWS</div>' +
-        `<h2 style="margin:0 0 12px;color:#0f172a;font-size:21px;line-height:1.4;">${escapeHtml(row[0])}</h2>` +
-        `<div style="display:inline-block;padding:6px 10px;border-radius:20px;background-color:#eff6ff;color:#1d4ed8;font-size:13px;">기간　${escapeHtml(row[1] || "미정")}</div>` +
-        (details
-          ? `<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:14px;">${details}</table>`
-          : "") +
-        (row[4]
-          ? `<p style="margin:16px 0 0;color:#475569;font-size:14px;line-height:1.7;white-space:pre-line;">${escapeHtml(row[4])}</p>`
-          : "") +
-        imageLink +
-        "</td></tr></table>"
-      );
-    })
-    .join("");
+      htmlBody += `
+        <div style="
+          margin:20px 25px;
+          border:1px solid #F0DFD8;
+          border-radius:14px;
+          overflow:hidden;
+          background:#FFFFFF;
+        ">
 
-  const htmlBody =
-    '<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8">' +
-    "<style>" +
-    "body{margin:0;padding:0;background-color:#f1f5f9;font-family:Arial,'Malgun Gothic',sans-serif;}" +
-    "@media only screen and (max-width:600px){.email-content{padding:20px 14px!important;}.email-title{font-size:23px!important;}}" +
-    "</style></head>" +
-    "<body style=\"margin:0;padding:0;background-color:#f1f5f9;font-family:Arial,'Malgun Gothic',sans-serif;\">" +
-    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f1f5f9;">' +
-    '<tr><td align="center" style="padding:28px 12px;">' +
-    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:680px;">' +
-    '<tr><td style="padding:30px 28px;border-radius:12px 12px 0 0;background-color:#1e3a8a;">' +
-    '<div style="margin-bottom:8px;color:#bfdbfe;font-size:12px;font-weight:bold;letter-spacing:2px;">LOCAL CULTURE</div>' +
-    '<h1 class="email-title" style="margin:0;color:#ffffff;font-size:28px;line-height:1.3;">이번 축제 소식</h1>' +
-    `<p style="margin:10px 0 0;color:#dbeafe;font-size:14px;">새로운 축제 ${festivals.length}건을 소개합니다.</p>` +
-    '</td></tr><tr><td class="email-content" style="padding:24px 20px 12px;background-color:#f8fafc;">' +
-    htmlCards +
-    "</td></tr>" +
-    '<tr><td style="padding:18px 24px 26px;border-radius:0 0 12px 12px;background-color:#f8fafc;color:#94a3b8;font-size:12px;line-height:1.6;text-align:center;">' +
-    "users 시트에 등록된 이메일 주소로 발송된 축제 소식입니다." +
-    "</td></tr></table>" +
-    "</td></tr></table></body></html>";
+          ${
+            safeImageUrl
+              ? `
+                <img
+                  src="${safeImageUrl}"
+                  alt="${safeName}"
+                  style="
+                    display:block;
+                    width:100%;
+                    max-height:300px;
+                    object-fit:cover;
+                  "
+                >
+              `
+              : `
+                <div style="
+                  padding:35px 15px;
+                  background:#FFF0E7;
+                  text-align:center;
+                  color:#D98564;
+                  font-size:14px;
+                ">
+                  FESTIVAL IMAGE
+                </div>
+              `
+          }
+
+          <div style="padding:22px;">
+
+            <div style="
+              font-size:12px;
+              color:#E27A59;
+              font-weight:bold;
+              margin-bottom:9px;
+            ">
+              FESTIVAL ${String(index + 1).padStart(2, "0")}
+            </div>
+
+            <div style="
+              font-size:21px;
+              font-weight:bold;
+              color:#403044;
+              line-height:1.5;
+              margin-bottom:12px;
+            ">
+              ${safeName}
+            </div>
+
+            <div style="
+              font-size:14px;
+              line-height:1.8;
+              color:#685B69;
+            ">
+              <div><strong>📅 기간</strong> : ${safePeriod}</div>
+              <div><strong>📍 장소</strong> : ${safePlace}</div>
+
+              ${
+                safeContact
+                  ? `<div><strong>☎ 문의</strong> : ${safeContact}</div>`
+                  : ""
+              }
+            </div>
+
+            <div style="
+              margin-top:16px;
+              padding-top:15px;
+              border-top:1px solid #F0E6E1;
+              font-size:14px;
+              line-height:1.8;
+              color:#786D79;
+              white-space:pre-line;
+            ">
+              ${safeDescription}
+            </div>
+
+          </div>
+        </div>
+      `;
+    });
+  } else {
+    htmlBody += `
+      <div style="
+        margin:25px;
+        padding:35px 20px;
+        text-align:center;
+        background:#FFF4EC;
+        border-radius:14px;
+      ">
+        <div style="font-size:35px;">🌿</div>
+
+        <div style="
+          margin-top:15px;
+          font-size:18px;
+          font-weight:bold;
+          color:#403044;
+        ">
+          이번 주에는 예정된 축제가 없습니다.
+        </div>
+
+        <div style="
+          margin-top:10px;
+          font-size:14px;
+          color:#897B87;
+          line-height:1.7;
+        ">
+          새로운 축제 소식은 홈페이지에서 확인해 보세요!
+        </div>
+      </div>
+    `;
+  }
+
+  // ==========================================
+  // 8. 홈페이지 이동 버튼
+  // ==========================================
+
+  htmlBody += `
+        <div style="
+          margin:35px 25px;
+          padding:30px 20px;
+          background:#FFF0E7;
+          border-radius:14px;
+          text-align:center;
+        ">
+
+          <div style="
+            font-size:19px;
+            font-weight:bold;
+            color:#403044;
+          ">
+            더 많은 축제가 궁금하다면?
+          </div>
+
+          <div style="
+            margin-top:10px;
+            font-size:14px;
+            color:#897B87;
+            line-height:1.7;
+          ">
+            전국의 다양한 축제 정보를 홈페이지에서 만나보세요.
+          </div>
+
+          <a
+            href="${festaEmailEscapeHtml_(websiteUrl)}"
+            target="_blank"
+            style="
+              display:inline-block;
+              margin-top:20px;
+              padding:14px 30px;
+              background:linear-gradient(135deg,#F28A50,#ED7180);
+              color:#ffffff;
+              text-decoration:none;
+              font-size:15px;
+              font-weight:bold;
+              border-radius:30px;
+            "
+          >
+            FESTA WEEK 바로가기 →
+          </a>
+
+        </div>
+
+        <!-- 푸터 -->
+        <div style="
+          padding:25px 15px;
+          background:#49364F;
+          text-align:center;
+          color:#F4E8F0;
+          font-size:12px;
+          line-height:1.8;
+        ">
+          FESTA WEEK<br>
+          전국 지역축제 정보 서비스
+        </div>
+
+      </div>
+    </div>
+  `;
+
+  // ==========================================
+  // 9. 일반 텍스트 메일도 함께 구성
+  // ==========================================
+
+  let plainBody =
+    "FESTA WEEK - 이번 주 축제 소식\n" +
+    weekStartText +
+    " ~ " +
+    weekEndText +
+    "\n\n";
+
+  if (weeklyFestivals.length > 0) {
+    weeklyFestivals.forEach((festival, index) => {
+      plainBody +=
+        index +
+        1 +
+        ". " +
+        festival.name +
+        "\n" +
+        "기간: " +
+        festival.period +
+        "\n" +
+        "장소: " +
+        festival.place +
+        "\n" +
+        "설명: " +
+        festival.description +
+        "\n\n";
+    });
+  } else {
+    plainBody += "이번 주에는 예정된 축제가 없습니다.\n\n";
+  }
+
+  plainBody += "더 많은 축제가 궁금하다면?\n" + websiteUrl;
+
+  // ==========================================
+  // 10. 이메일 발송
+  // ==========================================
 
   const remainingQuota = MailApp.getRemainingDailyQuota();
-  if (remainingQuota < recipients.length) {
+
+  if (remainingQuota < emails.length) {
     throw new Error(
-      "일일 이메일 발송 한도가 부족합니다. 남은 수신자 한도: " +
-        remainingQuota +
-        ", 발송 대상: " +
-        recipients.length,
+      "이메일 발송 가능 수량이 부족합니다. 남은 수량: " + remainingQuota,
     );
   }
 
-  recipients.forEach((recipient) => {
+  emails.forEach((email) => {
     MailApp.sendEmail({
-      to: recipient,
-      subject: "축제 소식",
+      to: email,
+      subject: subject,
       body: plainBody,
       htmlBody: htmlBody,
+      name: "FESTA WEEK",
     });
+
+    Logger.log("메일 발송 완료: " + email);
   });
 
-  Logger.log(
-    "축제 뉴스 발송 완료: " +
-      recipients.length +
-      "명, 뉴스 " +
-      festivals.length +
-      "건",
-  );
+  Logger.log("이번 주 축제 개수: " + weeklyFestivals.length);
+  Logger.log("메일 발송 대상: " + emails.length + "명");
+}
+
+// ==========================================
+// 날짜 형식 변환 함수
+// 예: 2026.12.01.(화)
+// ==========================================
+
+function festaEmailFormatDate_(date) {
+  const weekdays = ["일", "월", "화", "수", "목", "금", "토"];
+
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const weekday = weekdays[date.getUTCDay()];
+
+  return `${year}.${month}.${day}.(${weekday})`;
+}
+
+// ==========================================
+// 날짜 형식 변환 함수
+// 예: 2026.12.01.(화) ~ 2026.12.07.(월)
+// ==========================================
+
+function festaEmailParsePeriod_(periodText) {
+  if (!periodText) return null;
+
+  const text = String(periodText).trim();
+
+  // 날짜만 추출 (시간의 16:00, 21:00은 무시)
+  const datePattern =
+    /(\d{4})\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{1,2})|(\d{1,2})\s*[./-]\s*(\d{1,2})/g;
+
+  const matches = [...text.matchAll(datePattern)];
+
+  if (matches.length === 0) return null;
+
+  const currentYear = new Date().getFullYear();
+
+  function makeDate(match, year) {
+    const dateYear = match[1] ? Number(match[1]) : year;
+    const month = Number(match[1] ? match[2] : match[4]);
+    const day = Number(match[1] ? match[3] : match[5]);
+
+    const date = new Date(Date.UTC(dateYear, month - 1, day));
+
+    if (
+      date.getUTCFullYear() !== dateYear ||
+      date.getUTCMonth() !== month - 1 ||
+      date.getUTCDate() !== day
+    ) {
+      return null;
+    }
+
+    return {
+      date: date,
+      year: dateYear,
+      hasYear: Boolean(match[1]),
+    };
+  }
+
+  const startInfo = makeDate(matches[0], currentYear);
+
+  if (!startInfo) return null;
+
+  // 날짜가 하나뿐인 축제
+  if (matches.length === 1) {
+    return {
+      start: startInfo.date,
+      end: startInfo.date,
+    };
+  }
+
+  // 종료 날짜가 생략된 경우 시작 연도 사용
+  const endInfo = makeDate(matches[1], startInfo.year);
+
+  if (!endInfo) return null;
+
+  let endDate = endInfo.date;
+
+  // 연도가 생략된 종료일이 시작일보다 앞서면 다음 해로 처리
+  if (!endInfo.hasYear && endDate < startInfo.date) {
+    endDate = new Date(
+      Date.UTC(
+        startInfo.year + 1,
+        endInfo.date.getUTCMonth(),
+        endInfo.date.getUTCDate(),
+      ),
+    );
+  }
+
+  if (endDate < startInfo.date) return null;
+
+  return {
+    start: startInfo.date,
+    end: endDate,
+  };
+}
+
+// ==========================================
+// HTML 특수문자 처리 함수
+// ==========================================
+
+function festaEmailEscapeHtml_(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 // 이메일 구독 신청 정보를 users 시트에 저장
@@ -468,4 +910,12 @@ function subscribeUser(name, email) {
     success: true,
     message: "구독 신청이 완료되었습니다!",
   };
+}
+
+function checkLastCollectionTime() {
+  const savedTime = PropertiesService.getScriptProperties().getProperty(
+    "lastFestivalCollectionAt",
+  );
+
+  Logger.log("저장된 수집 시간: " + savedTime);
 }

@@ -46,7 +46,7 @@
       }
 
       .topbar-inner {
-        width: min(1120px, 100%);
+        width: min(1800px, 100%);
         height: 72px;
         margin: 0 auto;
         padding: 0 24px;
@@ -79,18 +79,29 @@
         align-items: center;
         padding: 75px 24px 95px;
         color: #fff;
+        background: #1b2b39;
+      }
+
+      .hero::before {
+        position: absolute;
+        inset: 0;
+        content: "";
         background:
           linear-gradient(
             90deg,
-            rgba(20, 34, 43, 0.78),
-            rgba(20, 34, 43, 0.35)
+            rgba(20, 34, 43, 0.82),
+            rgba(20, 34, 43, 0.42) 58%,
+            rgba(20, 34, 43, 0.12)
           ),
-          url("https://tong.visitkorea.or.kr/cms/resource/56/4082656_image2_1.png")
-            center 48% / cover no-repeat;
+          url("https://images.openai.com/static-rsc-4/2L0_eK4RI-Vv97aV0bK1h_tmgh4VKZ7n_yE8wT6fsSkUCgc9GxAgAf4Q75Jl_TlEIJCjjNkG8QhgDO1D1UE6neaPUesIMFm71SakYx1miPWccQy2u-qMd6RXOLbFt8i6xzThBiDyuNnFAZWmH8YbQEsxR7LHaofZxqWAKOVvEGhBI8KuOnPdci3_ZIc2kbDb?purpose=fullsize")
+            center 30% / cover no-repeat;
+        pointer-events: none;
       }
 
       .hero-inner {
-        width: min(1120px, 100%);
+        position: relative;
+        z-index: 1;
+        width: min(1250px, 100%);
         margin: 0 auto;
       }
 
@@ -125,7 +136,7 @@
       }
 
       main {
-        width: min(1120px, 100%);
+        width: min(1240px, 100%);
         margin: -36px auto 0;
         padding: 0 24px 70px;
         position: relative;
